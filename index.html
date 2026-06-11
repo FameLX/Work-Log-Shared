@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>Work Log</title>
+<title>Work Log — Shared</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;1,9..40,300&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet"/>
@@ -147,6 +147,36 @@ svg.icon.sm{width:13px;height:13px;}
   .ai-panel{width:100%;top:56px;}
 }
 </style>
+<!-- Firebase -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getFirestore, collection, doc, onSnapshot, setDoc, deleteDoc, getDocs } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyArFOfD3P-9nXBuD4CyRPM00EA5lc7fHg4",
+  authDomain: "work-log-shared.firebaseapp.com",
+  projectId: "work-log-shared",
+  storageBucket: "work-log-shared.firebasestorage.app",
+  messagingSenderId: "731022624868",
+  appId: "1:731022624868:web:6b132f0dabae1aa5557771"
+};
+
+const app = initializeApp(firebaseConfig);
+const db  = getFirestore(app);
+
+// Expose db and Firestore helpers to global scope for use in main script
+window._db         = db;
+window._collection = collection;
+window._doc        = doc;
+window._onSnapshot = onSnapshot;
+window._setDoc     = setDoc;
+window._deleteDoc  = deleteDoc;
+window._getDocs    = getDocs;
+window._fbReady    = true;
+
+// Start the app once Firebase is ready
+if(window._appInit) window._appInit();
+</script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 </head>
 <body>
@@ -155,8 +185,12 @@ svg.icon.sm{width:13px;height:13px;}
 
   <!-- TOPBAR -->
   <header class="topbar">
-    <div class="topbar-logo">Work Log <span>/ v2</span></div>
+    <div class="topbar-logo">Work Log <span>/ Shared</span></div>
     <div class="topbar-spacer"></div>
+    <div class="gcal-pill" id="db-status-pill" style="cursor:default;">
+      <div class="gcal-dot" id="db-status-dot" style="background:var(--warn);"></div>
+      <span id="db-status-text">Connecting…</span>
+    </div>
     <button class="gcal-pill" id="gcal-pill" onclick="openGCalModal()">
       <div class="gcal-dot"></div>
       <span id="gcal-pill-text">Connect Google Calendar</span>
@@ -295,7 +329,7 @@ svg.icon.sm{width:13px;height:13px;}
     <ol class="modal-steps">
       <li>Go to <a href="https://console.cloud.google.com" target="_blank" style="color:var(--info)">console.cloud.google.com</a> and sign in with any Google account. Click <strong>Select a project → New Project</strong>, give it any name, click Create.</li>
       <li>In the search bar type <strong>Google Calendar API</strong>, click it, then click <strong>Enable</strong>.</li>
-      <li>Go to <strong>APIs &amp; Services → Credentials → Create Credentials → OAuth client ID</strong>. Choose <em>Web application</em>. Under "Authorised JavaScript origins" add <span class="mono">https://famelx.github.io</span> and under "Authorised redirect URIs" add <span class="mono">https://famelx.github.io/Work-Log/</span>. Click Create.</li>
+      <li>Go to <strong>APIs &amp; Services → Credentials → Create Credentials → OAuth client ID</strong>. Choose <em>Web application</em>. Under "Authorised JavaScript origins" add <span class="mono">https://famelx.github.io</span> and under "Authorised redirect URIs" add <span class="mono">https://famelx.github.io/Work-Log-Shared/</span>. Click Create.</li>
       <li>Copy the <strong>Client ID</strong> shown (ends in <span class="mono">.apps.googleusercontent.com</span>) and paste it below.</li>
     </ol>
     <div class="form-group"><label class="field-label">OAuth Client ID</label><input type="text" id="gcal-client-id" placeholder="xxxx.apps.googleusercontent.com"/></div>
@@ -314,45 +348,85 @@ svg.icon.sm{width:13px;height:13px;}
 
 <script>
 // ── State ──────────────────────────────────────────────────────────────────
-let entries = JSON.parse(localStorage.getItem('wl2_entries') || '[]');
-let archived = JSON.parse(localStorage.getItem('wl2_archived') || '[]');
-let viewMode = 'active'; // 'active' or 'archive'
-let gcalToken = localStorage.getItem('wl2_gcal_token') || null;
+let entries  = [];   // live from Firestore
+let archived = [];   // live from Firestore
+let viewMode   = 'active';
+let gcalToken  = localStorage.getItem('wl2_gcal_token') || null;
 let filterType = 'All';
-let sortMode = 'newest';
-let editingId = null;
+let sortMode   = 'newest';
+let editingId  = null;
+let _unsubActive   = null;
+let _unsubArchived = null;
 
-// ── Init ───────────────────────────────────────────────────────────────────
-(function init(){
+// ── Init (called once Firebase module is ready) ────────────────────────────
+function _appInit(){
   document.getElementById('f-deadline').value = today();
   if(gcalToken){
     document.getElementById('gcal-pill').classList.add('connected');
     document.getElementById('gcal-pill-text').textContent = 'Calendar connected';
   }
-  render();
-})();
+  // Show loading state
+  document.getElementById('entries-list').innerHTML =
+    '<div class="empty-state"><div class="empty-icon">⏳</div><p>Connecting to shared database…</p></div>';
+
+  // ── Real-time listeners ──────────────────────────────────────────────────
+  const db = window._db;
+  _unsubActive = window._onSnapshot(
+    window._collection(db,'entries'),
+    snap => {
+      entries = snap.docs.map(d=>({...d.data(), id: d.id}));
+      // Mark DB as connected on first snapshot
+      const dot = document.getElementById('db-status-dot');
+      const txt = document.getElementById('db-status-text');
+      if(dot){ dot.style.background='var(--success)'; }
+      if(txt){ txt.textContent='Shared DB connected'; }
+      if(viewMode==='active') render();
+    },
+    err => {
+      console.error('Firestore active error',err);
+      const dot = document.getElementById('db-status-dot');
+      const txt = document.getElementById('db-status-text');
+      if(dot){ dot.style.background='var(--danger)'; }
+      if(txt){ txt.textContent='DB error'; }
+      toast('Database error: '+err.message);
+    }
+  );
+  _unsubArchived = window._onSnapshot(
+    window._collection(db,'archived'),
+    snap => {
+      archived = snap.docs.map(d=>({...d.data(), id: d.id}));
+      if(viewMode==='archive') render();
+      const badge = document.getElementById('archive-count');
+      if(badge) badge.textContent = archived.length > 0 ? archived.length : '';
+    },
+    err => { console.error('Firestore archived error',err); }
+  );
+}
+window._appInit = _appInit;
+// If Firebase module already loaded before this script ran, call init now
+if(window._fbReady) _appInit();
 
 function today(){ return new Date().toISOString().split('T')[0]; }
 
 // ── CRUD ───────────────────────────────────────────────────────────────────
-function addEntry(){
+async function addEntry(){
   const name = v('f-name'); const type = v('f-type');
   const deadline = v('f-deadline'); const remark = v('f-remark');
   if(!name){ toast('Enter a work name.'); return; }
   const time = v('f-time');
   const entry = {id: Date.now(), name, type, deadline, time, remark, created: new Date().toISOString()};
-  entries.unshift(entry);
-  save(); render(); clearForm();
+  await saveEntryDoc(entry);
+  clearForm();
   toast('Entry added.');
   if(gcalToken && deadline) pushToGCal(entry);
 }
 
-function deleteEntry(id){
+async function deleteEntry(id){
   if(!confirm('Delete this entry?')) return;
   const entry = entries.find(e=>e.id===id);
-  if(entry) deleteFromGCal(entry); // sync delete — no-op if no token or no gcalEventId
-  entries = entries.filter(e=>e.id!==id);
-  save(); render(); toast('Entry deleted.');
+  if(entry) deleteFromGCal(entry);
+  await deleteEntryDoc(String(id), 'entries');
+  toast('Entry deleted.');
 }
 
 function startEdit(id){
@@ -362,7 +436,7 @@ function startEdit(id){
 
 function cancelEdit(){ editingId = null; render(); }
 
-function saveEdit(id){
+async function saveEdit(id){
   const e = entries.find(x=>x.id===id); if(!e) return;
   const name = v('edit-name-'+id);
   if(!name){ toast('Name cannot be empty.'); return; }
@@ -372,38 +446,45 @@ function saveEdit(id){
   e.time = v('edit-time-'+id);
   e.remark = v('edit-remark-'+id);
   editingId = null;
-  save(); render(); toast('Entry updated.');
-  // Re-sync to Google Calendar if connected and has deadline (PATCH if existing event, else skip)
+  await saveEntryDoc(e);
+  render(); toast('Entry updated.');
   if(gcalToken && e.deadline && e.gcalEventId) patchGCal(e);
 }
 
-function save(){ 
-  localStorage.setItem('wl2_entries', JSON.stringify(entries)); 
-  localStorage.setItem('wl2_archived', JSON.stringify(archived));
+// Firestore helpers — write a single entry doc
+async function saveEntryDoc(entry, collName='entries'){
+  const db = window._db;
+  const docRef = window._doc(db, collName, String(entry.id));
+  await window._setDoc(docRef, entry);
 }
+async function deleteEntryDoc(id, collName='entries'){
+  const db = window._db;
+  await window._deleteDoc(window._doc(db, collName, String(id)));
+}
+function save(){} // no-op — Firestore listeners keep state in sync
 
-function archiveEntry(id){
+async function archiveEntry(id){
   const e = entries.find(x=>x.id===id); if(!e) return;
   e.archivedAt = new Date().toISOString();
-  archived.unshift(e);
-  entries = entries.filter(x=>x.id!==id);
-  save(); render(); toast('Entry archived. View it in Archive.');
+  await saveEntryDoc(e, 'archived');
+  await deleteEntryDoc(String(id), 'entries');
+  toast('Entry archived. View it in Archive.');
 }
 
-function restoreEntry(id){
+async function restoreEntry(id){
   const e = archived.find(x=>x.id===id); if(!e) return;
   delete e.archivedAt;
-  entries.unshift(e);
-  archived = archived.filter(x=>x.id!==id);
-  save(); render(); toast('Entry restored to active.');
+  await saveEntryDoc(e, 'entries');
+  await deleteEntryDoc(String(id), 'archived');
+  toast('Entry restored to active.');
 }
 
-function deleteArchived(id){
+async function deleteArchived(id){
   if(!confirm('Permanently delete this entry? This cannot be undone.')) return;
   const entry = archived.find(x=>x.id===id);
   if(entry) deleteFromGCal(entry);
-  archived = archived.filter(x=>x.id!==id);
-  save(); render(); toast('Entry permanently deleted.');
+  await deleteEntryDoc(String(id), 'archived');
+  toast('Entry permanently deleted.');
 }
 function v(id){ return document.getElementById(id)?.value.trim() || ''; }
 
@@ -577,7 +658,7 @@ function gcalAuthorise(){
   const cid = document.getElementById('gcal-client-id').value.trim();
   if(!cid){ toast('Paste your Client ID first.'); return; }
   const scope = encodeURIComponent('https://www.googleapis.com/auth/calendar.events');
-  const redirect = encodeURIComponent('https://famelx.github.io/Work-Log/');
+  const redirect = encodeURIComponent('https://famelx.github.io/Work-Log-Shared/');
   window.open(`https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(cid)}&redirect_uri=${redirect}&response_type=token&scope=${scope}&prompt=consent`,'_blank','width=520,height=620');
   document.getElementById('gcal-token-section').style.display='block';
   document.getElementById('gcal-modal-actions').innerHTML=`<button class="btn" onclick="closeGCalModal()">Cancel</button><button class="btn btn-primary" onclick="gcalSaveToken()">Connect</button>`;
